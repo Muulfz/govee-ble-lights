@@ -5,7 +5,7 @@ from .const import DOMAIN
 from .light import MUSICA, VIDEO_MODELOS, GoveeBoundEntity
 
 PARAMS = [("saturacao", "Saturacao", "mdi:palette"), ("sensibilidade", "Sensibilidade", "mdi:pulse"),
-          ("sens_musica", "Sensibilidade musica", "mdi:music-note")]
+          ("sens_musica", "Sensibilidade musica", "mdi:music-note"), ("suavidade", "Suavidade", "mdi:tune")]
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -30,6 +30,20 @@ class GoveeVideoNumber(GoveeBoundEntity, NumberEntity):
         self._attr_icon = icone
         self._attr_unique_id = f"{light.unique_id}_{chave}"
         self._attr_name = f"Govee {light._model} {nome}"
+        if chave == "sens_musica":
+            self._attr_native_min_value = 0
+            self._attr_native_max_value = 99
+        else:
+            self._attr_native_min_value = 1
+            self._attr_native_max_value = 100
+
+    @property
+    def native_min_value(self) -> float:
+        return self._attr_native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        return self._attr_native_max_value
 
     @property
     def available(self) -> bool:
@@ -40,4 +54,5 @@ class GoveeVideoNumber(GoveeBoundEntity, NumberEntity):
         return self._light._video.get(self._chave)
 
     async def async_set_native_value(self, value: float) -> None:
-        await self._light.async_set_video(self._chave, max(1, min(100, round(value))))
+        await self._light.async_set_video(
+            self._chave, max(self._attr_native_min_value, min(self._attr_native_max_value, round(value))))

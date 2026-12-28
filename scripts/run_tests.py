@@ -1,4 +1,4 @@
-"""Run deterministic pure offline tests (session guard, cleanup, priority/poll/light logic).
+"""Run deterministic pure offline tests (session guard, cleanup, priority/poll, protocol consistency).
 
 Note: test_copias.py (BlueZ duplicate-notify stress) uses sub-millisecond timer cascades and is
 run standalone on the machine where timing is controlled, not in mixed OS discovery.
@@ -16,6 +16,8 @@ DETERMINISTIC_TESTS = (
     "test_session_guard.py",
     "test_govee_session_cleanup.py",
     "test_govee_priority_and_poll.py",
+    "test_protocol_consistency.py",
+    "test_review_regressions.py",
 )
 
 with tempfile.TemporaryDirectory() as td_str:

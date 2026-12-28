@@ -29,13 +29,14 @@ import json
 from .govee_utils import prepareMultiplePacketsData
 import base64
 from . import Hub
-from .govee_crypto import GoveeSession, frame
+from .govee_crypto import GoveeSession, frame, GoveeError
 from .session_guard import SessionClosedError, SessionGuard, compute_poll_backoff
 from datetime import timedelta
 
 SCAN_INTERVAL = timedelta(seconds=60)
 SESSION_TIMEOUT = 20  # bound lock hold time so user commands never wait 75 s
 EXTRAS_POLL_INTERVAL_SECONDS = 300.0
+SCENE_MULTIPACKET_INTERVAL_S = 0.3
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,10 +64,10 @@ VIDEO_PARAMS = {"saturacao": 0x0E, "sensibilidade": 0x01, "barra_preta": 0x0B}
 # H66A1: sem A9 0E, A9 01 aceita mas nao muda (fica 50); efeitos 8..11 aceites, nomes por identificar (o codigo esta
 # no modulo on-demand pact_h6099 da app).
 VIDEO_MODELOS = {
-    "H6604": {"a9": ("saturacao", "sensibilidade", "barra_preta"), "modo": (), "areas": {8: "Parte", 9: "Todos"}},
-    "H66A1": {"a9": ("barra_preta",), "modo": ("saturacao",), "areas": {8: "Modo 8", 9: "Modo 9", 10: "Modo 10", 11: "Modo 11"}},
+    "H6604": {"a9": ("saturacao", "sensibilidade", "barra_preta"), "modo": ("suavidade",), "areas": {8: "Parte", 9: "Todos"}},
+    "H66A1": {"a9": ("barra_preta",), "modo": ("saturacao", "suavidade"), "areas": {8: "Modo 8", 9: "Modo 9", 10: "Modo 10", 11: "Modo 11"}},
 }
-BYTE_MODO = {"saturacao": 3}
+BYTE_MODO = {"saturacao": 3, "suavidade": 6}
 
 class LedCommand(IntEnum):
     """ A control command packet's type. """
@@ -315,6 +316,11 @@ class GoveeBluetoothLight(LightEntity):
         saved = await self._store.async_load() or {}
         if saved.get("bytes"):
             self._dreamview = bytes.fromhex(saved["bytes"])
+            cfg = VIDEO_MODELOS.get(self._model)
+            if cfg:
+                for chave in cfg["modo"]:
+                    if self._dreamview and len(self._dreamview) > BYTE_MODO[chave]:
+                        self._video[chave] = self._dreamview[BYTE_MODO[chave]]
         # Biblioteca de cenas do proprio SKU (app2.govee.com/appsku/v1/light-effect-libraries?sku=..., 2026-10-13):
         # uma cena por lightEffect -> (sceneCode, scenceParam em bytes ou None)
         path = Path(__file__).parent / "jsons" / (self._model + ".json")
@@ -430,19 +436,28 @@ class GoveeBluetoothLight(LightEntity):
             raise HomeAssistantError(f"Govee {self._model}: {err}") from err
 
     async def _read_state(self, s: GoveeSession, full: bool = True) -> None:
-        # Core (3 requests): power, brightness, mode.
-        self._state = (await s.request(frame(0xAA, 0x01)))[2] == 1
-        self._brightness = max(1, round((await s.request(frame(0xAA, 0x04)))[2] * 255 / 100))
+        # Core (3 requests): power, brightness, mode. Validate lengths before mutating state.
+        power = await s.request(frame(0xAA, 0x01))
+        if len(power) < 3:
+            raise GoveeError(f"Govee {self._model}: short AA 01 response ({len(power)} bytes)")
+        bri = await s.request(frame(0xAA, 0x04))
+        if len(bri) < 3:
+            raise GoveeError(f"Govee {self._model}: short AA 04 response ({len(bri)} bytes)")
         mode = await s.request(frame(0xAA, 0x05, [0x01]))
+        if len(mode) < 9:
+            raise GoveeError(f"Govee {self._model}: short AA 05 response ({len(mode)} bytes)")
+        self._state = power[2] == 1
+        self._brightness = max(1, round(bri[2] * 255 / 100))
         self._mode, self._mode_bytes = mode[2], bytes(mode[2:9])
-        if self._mode == 0x00 and bytes(mode[2:9]) != self._dreamview and self._store is not None:
+        if self._mode == 0x00 and bytes(mode[2:9]) != self._dreamview:
             self._dreamview = bytes(mode[2:9])
-            await self._store.async_save({"bytes": self._dreamview.hex()})
+            if self._store is not None:
+                await self._store.async_save({"bytes": self._dreamview.hex()})
         self._kelvin = (int.from_bytes(mode[4:6], "big") or None) if self._mode == 0x15 and mode[3] == 0x01 else None
-        if self._mode == 0x13:
+        if self._mode == 0x13 and len(mode) >= 11:
             self._musica = bytes(mode[2:11])
         if self._model in MUSICA:
-            self._video["sens_musica"] = max(1, self._musica[2])
+            self._video["sens_musica"] = min(99, max(0, self._musica[2]))
         cfg = VIDEO_MODELOS.get(self._model)
         if cfg:
             for chave in cfg["modo"]:
@@ -451,22 +466,44 @@ class GoveeBluetoothLight(LightEntity):
 
         if full:
             # Extras (segments pages, gradient, HDMI, video A9 params) — bounded frequency.
+            # Build local values first so a short packet does not half-overwrite state.
+            new_rgb = self._rgb
+            new_segmentos = self._segmentos
             if self._mode in (0x15, 0x02, 0x0B, 0x0D):
                 n = SEGMENTS.get(self._model, 0)
                 seg = []
                 for pagina in range(1, max(1, -(-n // 4)) + 1):
                     c = await s.request(frame(0xAA, 0xA5, [pagina]), 3)
+                    if len(c) < 19:
+                        raise GoveeError(f"Govee {self._model}: short AA A5 response ({len(c)} bytes)")
                     seg += [tuple(c[3 + 4 * i:7 + 4 * i]) for i in range(4)]
-                self._rgb = seg[0][1:] if seg else self._rgb
-                self._segmentos = seg[:n] or None
+                new_rgb = seg[0][1:] if seg else self._rgb
+                new_segmentos = seg[:n] or None
             else:
-                self._segmentos = None
-            self._gradient = (await s.request(frame(0xAA, 0xA3)))[2] == 1
+                new_segmentos = None
+            gradient_resp = await s.request(frame(0xAA, 0xA3))
+            if len(gradient_resp) < 3:
+                raise GoveeError(f"Govee {self._model}: short AA A3 response ({len(gradient_resp)} bytes)")
+            new_gradient = gradient_resp[2] == 1
+            new_hdmi = self._hdmi
             if self._model in HDMI_MODELS:
-                self._hdmi = (await s.request(frame(0xAA, 0xA9, [0x03]), 3))[4]
+                hdmi_resp = await s.request(frame(0xAA, 0xA9, [0x03]), 3)
+                if len(hdmi_resp) < 5:
+                    raise GoveeError(f"Govee {self._model}: short AA A9 response ({len(hdmi_resp)} bytes)")
+                new_hdmi = hdmi_resp[4]
+            new_video_a9 = {}
             if cfg:
                 for chave in cfg["a9"]:
-                    self._video[chave] = (await s.request(frame(0xAA, 0xA9, [VIDEO_PARAMS[chave]]), 3))[4]
+                    a9_resp = await s.request(frame(0xAA, 0xA9, [VIDEO_PARAMS[chave]]), 3)
+                    if len(a9_resp) < 5:
+                        raise GoveeError(f"Govee {self._model}: short AA A9 response ({len(a9_resp)} bytes)")
+                    new_video_a9[chave] = a9_resp[4]
+            self._rgb = new_rgb
+            self._segmentos = new_segmentos
+            self._gradient = new_gradient
+            if self._model in HDMI_MODELS:
+                self._hdmi = new_hdmi
+            self._video.update(new_video_a9)
             self._extras_next_due = time.monotonic() + EXTRAS_POLL_INTERVAL_SECONDS
 
         self._failures = 0
@@ -502,7 +539,10 @@ class GoveeBluetoothLight(LightEntity):
         async def work(s: GoveeSession):
             await s.request(frame(0x33, 0xA9, [0x03, 0x01, port]))
             # Single quick readback to catch Sync Box port refusal without 10 extra queries.
-            return (await s.request(frame(0xAA, 0xA9, [0x03]), 3))[4]
+            resp = await s.request(frame(0xAA, 0xA9, [0x03]), 3)
+            if len(resp) < 5:
+                raise GoveeError(f"Govee {self._model}: short AA A9 response ({len(resp)} bytes)")
+            return resp[4]
         got = await self._session(work, urgent=True)
         self._hdmi = got
         if got != port:
@@ -513,7 +553,7 @@ class GoveeBluetoothLight(LightEntity):
     async def async_set_video(self, chave: str, valor: int) -> None:
         """Saturacao/sensibilidade 1-100, barra preta 0/1: 33 A9 <sub> 01 <valor>, ou o byte do modo video."""
         if chave == "sens_musica":
-            return await self._set_musica(2, min(99, int(valor)))
+            return await self._set_musica(2, max(0, min(99, int(valor))))
         if chave in VIDEO_MODELOS.get(self._model, {}).get("modo", ()):
             return await self._set_byte_dreamview(BYTE_MODO[chave], int(valor))
 
@@ -531,37 +571,60 @@ class GoveeBluetoothLight(LightEntity):
     async def async_set_area(self, valor: int) -> None:
         await self._set_byte_dreamview(2, valor)
 
+    async def async_set_dreamview_voice(self, on: bool) -> None:
+        await self._set_byte_dreamview(4, 1 if on else 0)
+
     async def _set_byte_dreamview(self, idx: int, valor: int) -> None:
-        """Muda um byte do modo video guardado. Com DreamView ligado aplica ja (envia o modo)."""
+        """Change one byte of the stored video mode; apply now when DreamView is on."""
         if not self._dreamview:
             raise HomeAssistantError("Ainda nao li o DreamView deste aparelho: liga-o uma vez na app Govee")
-        b = bytearray(self._dreamview)
-        b[idx] = valor
-        self._dreamview = bytes(b)
-        if self._store is not None:
-            await self._store.async_save({"bytes": self._dreamview.hex()})
+        idx_int = int(idx)
+        valor_int = int(valor)
+        if not 0 <= idx_int < len(self._dreamview):
+            raise HomeAssistantError(f"Govee {self._model}: DreamView byte index out of range: {idx_int}")
+        if not 0 <= valor_int <= 255:
+            raise HomeAssistantError(f"Govee {self._model}: DreamView byte value out of range: {valor_int}")
+        candidate = bytearray(self._dreamview)
+        candidate[idx_int] = valor_int
+        candidate_bytes = bytes(candidate)
         if self._mode == 0x00:
             async def work(s: GoveeSession):
-                await s.request(frame(0x33, LedCommand.COLOR, self._dreamview))
+                await s.request(frame(0x33, LedCommand.COLOR, candidate_bytes))
             await self._session(work, urgent=True)
+        old_dreamview = self._dreamview
+        self._dreamview = candidate_bytes
+        try:
+            if self._store is not None:
+                await self._store.async_save({"bytes": self._dreamview.hex()})
+        except Exception:
+            self._dreamview = old_dreamview
+            raise
         cfg = VIDEO_MODELOS.get(self._model)
         if cfg:
             for chave in cfg["modo"]:
-                if BYTE_MODO[chave] == idx:
-                    self._video[chave] = int(valor)
+                if BYTE_MODO.get(chave) == idx_int:
+                    self._video[chave] = valor_int
         self._notify_listeners()
         self.async_write_ha_state()
 
     async def _set_musica(self, idx: int, valor: int) -> None:
-        """Muda um byte do modo musica; aplica ja se em musica, senao fica guardado."""
-        b = bytearray(self._musica)
-        b[idx] = valor
-        self._musica = bytes(b)
-        self._video["sens_musica"] = max(1, self._musica[2])
+        """Change one byte of the music mode; apply now when in music, otherwise keep it stored."""
+        idx_int = int(idx)
+        valor_int = int(valor)
+        if not 0 <= idx_int < 9:
+            raise HomeAssistantError(f"Govee {self._model}: music byte index out of range: {idx_int}")
+        if not 0 <= valor_int <= 255:
+            raise HomeAssistantError(f"Govee {self._model}: music byte value out of range: {valor_int}")
+        base = bytes(self._musica) if self._musica else b""
+        candidate = bytearray(base.ljust(9, b"\0")[:9])
+        candidate[idx_int] = valor_int
+        candidate_bytes = bytes(candidate)
         if self._mode == 0x13:
             async def work(s: GoveeSession):
-                await s.request(frame(0x33, LedCommand.COLOR, self._musica))
+                await s.request(frame(0x33, LedCommand.COLOR, candidate_bytes))
             await self._session(work, urgent=True)
+        self._musica = candidate_bytes
+        self._video["sens_musica"] = min(99, max(0, self._musica[2]))
         self._notify_listeners()
         self.async_write_ha_state()
 
@@ -645,7 +708,7 @@ class GoveeBluetoothLight(LightEntity):
                 if param:
                     for command in prepareMultiplePacketsData(0xa3, array.array('B', [0x02]), array.array('B', param)):
                         await s.send(bytes(command))
-                        await asyncio.sleep(0.05)
+                        await asyncio.sleep(SCENE_MULTIPACKET_INTERVAL_S)
                 await s.request(frame(0x33, LedCommand.COLOR, [0x04, code & 0xFF, code >> 8]))
 
         # s.request on 0x33 frames already waits for the device ACK; reflect confirmed intent locally.
@@ -683,7 +746,10 @@ class GoveeBluetoothLight(LightEntity):
             if self._model in NO_POWER_OFF:
                 await s.request(self._color(0, 0, 0))
                 # Single power read keeps Sync Box is_on semantics without full 10-query scan.
-                return (await s.request(frame(0xAA, 0x01)))[2] == 1
+                resp = await s.request(frame(0xAA, 0x01))
+                if len(resp) < 3:
+                    raise GoveeError(f"Govee {self._model}: short AA 01 response ({len(resp)} bytes)")
+                return resp[2] == 1
             await s.request(frame(0x33, LedCommand.POWER, [0x0]))
             return False
         power_state = await self._session(work, urgent=True)
