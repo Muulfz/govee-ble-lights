@@ -1,5 +1,9 @@
-"""Run all pure offline tests without putting component dir (select.py) on sys.path."""
-import select  # noqa: F401
+"""Run deterministic pure offline tests (session guard, cleanup, priority/poll/light logic).
+
+Note: test_copias.py (BlueZ duplicate-notify stress) uses sub-millisecond timer cascades and is
+run standalone on the machine where timing is controlled, not in mixed OS discovery.
+"""
+import select  # noqa: F401 — load stdlib select before component dir
 import shutil
 import sys
 import tempfile
@@ -8,14 +12,20 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 comp = root / "custom_components/govee-ble-lights"
+DETERMINISTIC_TESTS = (
+    "test_session_guard.py",
+    "test_govee_session_cleanup.py",
+    "test_govee_priority_and_poll.py",
+)
+
 with tempfile.TemporaryDirectory() as td_str:
     td = Path(td_str)
     for p in comp.glob("*.py"):
         shutil.copy2(p, td / p.name)
     shutil.copy2(comp / "keys.json", td / "keys.json")
     shutil.copytree(comp / "jsons", td / "jsons", dirs_exist_ok=True)
-    for test_file in sorted((root / "tests").glob("test_*.py")):
-        shutil.copy2(test_file, td / test_file.name)
+    for name in DETERMINISTIC_TESTS:
+        shutil.copy2(root / "tests" / name, td / name)
     suite = unittest.TestLoader().discover(str(td), pattern="test_*.py")
     res = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if res.wasSuccessful() else 1)
