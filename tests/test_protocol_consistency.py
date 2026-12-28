@@ -14,6 +14,7 @@ import enum
 import importlib
 import importlib.util
 import sys
+import time
 import types
 import unittest
 from pathlib import Path
@@ -674,7 +675,7 @@ class ProtocolConsistencyTests(unittest.IsolatedAsyncioTestCase):
         power_off = self.m.light.frame(0x33, self.m.light.LedCommand.POWER, [0x00])
         self.assertNotIn(power_off, fake.requests)
 
-    async def test_read_state_short_segment_page_raises_govee_error(self):
+    async def test_read_state_short_segment_page_keeps_cache_and_retries_sooner(self):
         light = self._make_light("H66A1")
         frame = self.m.light.frame
         mode_reply = frame(0xAA, 0x05, bytes([0x15, 0x01, 0x09, 0xC4, 0, 0, 0]))
@@ -686,13 +687,25 @@ class ProtocolConsistencyTests(unittest.IsolatedAsyncioTestCase):
 
         fake = _ScriptedSession(
             handler=self._core_handler(mode_reply=mode_reply, extra_handler=extra_handler))
-        light._gradient = False
+        light._gradient = True
+        light._segmentos = [(50, 1, 2, 3)] * 14
+        light._rgb = (9, 9, 9)
 
-        with self.assertRaises(self.m.light.GoveeError):
-            await light._read_state(fake, full=True)
+        # A failing extra no longer fails the healthy core poll (adversarial review fix 4).
+        await light._read_state(fake, full=True)
+        self.assertEqual(light._failures, 0)
+        self.assertTrue(light._state)
+        self.assertEqual(light._mode, 0x15)
+        # Cached values survive the short segment page reply.
+        self.assertEqual(light._segmentos, [(50, 1, 2, 3)] * 14)
+        self.assertEqual(light._rgb, (9, 9, 9))
+        # The gradient extra after the failed one still updates normally (reply byte 2 is 0).
         self.assertFalse(light._gradient)
+        retry_at = light._extras_next_due - time.monotonic()
+        self.assertGreater(retry_at, 0)
+        self.assertLessEqual(retry_at, self.m.light.EXTRAS_RETRY_INTERVAL_SECONDS)
 
-    async def test_read_state_short_a9_extra_raises_govee_error(self):
+    async def test_read_state_short_a9_extra_keeps_cache_and_retries_sooner(self):
         light = self._make_light("H6604")
         frame = self.m.light.frame
 
@@ -706,9 +719,19 @@ class ProtocolConsistencyTests(unittest.IsolatedAsyncioTestCase):
         fake = _ScriptedSession(handler=self._core_handler(extra_handler=extra_handler))
         light._hdmi = 2
 
-        with self.assertRaises(self.m.light.GoveeError):
-            await light._read_state(fake, full=True)
+        # A failing extra no longer fails the healthy core poll (adversarial review fix 4).
+        await light._read_state(fake, full=True)
+        self.assertEqual(light._failures, 0)
+        # Core poll results are applied despite the failing A9 extras.
+        self.assertTrue(light._state)
+        self.assertEqual(light._mode, 0x00)
+        self.assertEqual(light._dreamview, DREAMVIEW_BYTES)
+        # Cached values survive the short extra reply.
         self.assertEqual(light._hdmi, 2)
+        self.assertTrue(light._gradient)
+        retry_at = light._extras_next_due - time.monotonic()
+        self.assertGreater(retry_at, 0)
+        self.assertLessEqual(retry_at, self.m.light.EXTRAS_RETRY_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":

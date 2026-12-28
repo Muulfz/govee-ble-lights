@@ -105,11 +105,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     hub = hass.data[DOMAIN].get(entry.entry_id)
-    if hub and getattr(hub, "ble_light", None):
-        await hub.ble_light.async_shutdown()
     unload_ok = await hass.config_entries.async_unload_platforms(entry, BLE_PLATFORMS if entry.data.get(CONF_MODEL) else PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        # Shut the BLE conversation down only after the platforms are confirmed
+        # unloaded, so a failed unload never cancels work on a live entry.
+        if hub and getattr(hub, "ble_light", None):
+            await hub.ble_light.async_shutdown()
+        hass.data[DOMAIN].pop(entry.entry_id, None)
 
     return unload_ok
 

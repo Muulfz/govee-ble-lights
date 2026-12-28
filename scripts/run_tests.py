@@ -17,6 +17,7 @@ DETERMINISTIC_TESTS = (
     "test_govee_session_cleanup.py",
     "test_govee_priority_and_poll.py",
     "test_protocol_consistency.py",
+    "test_adversarial_fixes.py",
     "test_review_regressions.py",
 )
 
