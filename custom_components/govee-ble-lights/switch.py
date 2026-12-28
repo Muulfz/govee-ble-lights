@@ -2,7 +2,7 @@
 from homeassistant.components.switch import SwitchEntity
 
 from .const import DOMAIN
-from .light import VIDEO_MODELOS
+from .light import VIDEO_MODELOS, GoveeBoundEntity
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -11,17 +11,14 @@ async def async_setup_entry(hass, entry, async_add_entities):
         async_add_entities([GoveeGradientSwitch(light)] + ([GoveeBarraPretaSwitch(light)] if "barra_preta" in VIDEO_MODELOS.get(light._model, {}).get("a9", ()) else []))
 
 
-class GoveeGradientSwitch(SwitchEntity):
+class GoveeGradientSwitch(GoveeBoundEntity, SwitchEntity):
     _attr_should_poll = False
     _attr_icon = "mdi:gradient-horizontal"
 
     def __init__(self, light) -> None:
-        self._light = light
+        super().__init__(light)
         self._attr_unique_id = f"{light.unique_id}_gradient"
         self._attr_name = f"Govee {light._model} Gradiente"
-
-    async def async_added_to_hass(self) -> None:
-        self._light._listeners.append(self.async_write_ha_state)
 
     @property
     def available(self) -> bool:
@@ -38,18 +35,15 @@ class GoveeGradientSwitch(SwitchEntity):
         await self._light.async_set_gradient(False)
 
 
-class GoveeBarraPretaSwitch(SwitchEntity):
+class GoveeBarraPretaSwitch(GoveeBoundEntity, SwitchEntity):
     """Eliminacao da barra preta no DreamView da Sync Box (A9 0B)."""
     _attr_should_poll = False
     _attr_icon = "mdi:fit-to-screen-outline"
 
     def __init__(self, light) -> None:
-        self._light = light
+        super().__init__(light)
         self._attr_unique_id = f"{light.unique_id}_barra_preta"
         self._attr_name = f"Govee {light._model} Barra preta"
-
-    async def async_added_to_hass(self) -> None:
-        self._light._listeners.append(self.async_write_ha_state)
 
     @property
     def available(self) -> bool:

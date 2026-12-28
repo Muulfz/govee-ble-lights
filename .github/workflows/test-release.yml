@@ -16,7 +16,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install cryptography
+      - run: pip install cryptography voluptuous
       - name: Pure offline tests (SessionGuard + cleanup)
         run: python scripts/run_tests.py
       - name: Build flat release zip and verify H66A1.json

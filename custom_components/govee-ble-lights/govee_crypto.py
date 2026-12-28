@@ -118,6 +118,9 @@ class GoveeSession:
         client, self.client = self.client, None
         if client is None:
             return
+        # Skip BlueZ disconnect if already disconnected (avoids DoesNotExist/UnknownObject noise).
+        if not getattr(client, "is_connected", True):
+            return
         # A sessão pode expirar precisamente durante o fecho. A tarefa de
         # limpeza tem o seu próprio limite e não morre com a ordem cancelada.
         close = asyncio.create_task(asyncio.wait_for(client.disconnect(), timeout=3))
@@ -229,13 +232,13 @@ class GoveeSession:
             return _gcm_dec(self._dkey, self._div + r[:4], r[4:], r[:4])
         return _gcm_dec(self._dkey, self._div + r[3:7], r[7:], r[:7])
 
-    async def request(self, f: bytes, n: int = 2) -> bytes:
+    async def request(self, f: bytes, n: int = 2, timeout: float = 4.0) -> bytes:
         """Envia e devolve a resposta com o mesmo cabecalho (33 xx = ack, AA xx = leitura)."""
         if self.version != 2:  # sem contador, dois pedidos iguais tem respostas iguais: a segunda nao e copia
             self._ultima = b""
         await self.send(f)
         try:
-            r = await self._espera(self._abrir, f[:n])
+            r = await self._espera(self._abrir, f[:n], timeout=timeout)
         except TimeoutError as err:
             raise GoveeError(f"sem resposta a {f[:2].hex()}") from err
         if f[0] == 0x33 and r[2] != 0:

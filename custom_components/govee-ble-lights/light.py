@@ -4,6 +4,7 @@ import array
 import asyncio
 import logging
 import re
+import time
 
 from enum import IntEnum
 import bleak_retry_connector
@@ -29,17 +30,18 @@ from .govee_utils import prepareMultiplePacketsData
 import base64
 from . import Hub
 from .govee_crypto import GoveeSession, frame
-from .session_guard import SessionClosedError, SessionGuard
+from .session_guard import SessionClosedError, SessionGuard, compute_poll_backoff
 from datetime import timedelta
 
-SCAN_INTERVAL = timedelta(seconds=60)  # cada leitura BLE ocupa o aparelho ~2 s
-SESSION_TIMEOUT = 75
+SCAN_INTERVAL = timedelta(seconds=60)
+SESSION_TIMEOUT = 20  # bound lock hold time so user commands never wait 75 s
+EXTRAS_POLL_INTERVAL_SECONDS = 300.0
 
 
 _LOGGER = logging.getLogger(__name__)
 
 UUID_CONTROL_CHARACTERISTIC = '00010203-0405-0607-0809-0a0b0c0d2b11'
-EFFECT_PARSE = re.compile("\[(\d+)/(\d+)/(\d+)/(\d+)]")
+EFFECT_PARSE = re.compile(r"\[(\d+)/(\d+)/(\d+)/(\d+)]")
 SEGMENTED_MODELS = ['H6053', 'H6072', 'H6102', 'H6199', 'H66A1', 'H6604']
 # N.o de segmentos: lidos em AA A5 1..4 (4 x [bri R G B] por pagina); o H6604 tem 14 + 1 vazio (2026-10-17)
 SEGMENTS = {'H66A1': 14, 'H6604': 14}
@@ -293,6 +295,9 @@ class GoveeBluetoothLight(LightEntity):
         self._failures = 0
         self._sessions = SessionGuard(SESSION_TIMEOUT)
         self._store = None
+        self._extras_next_due = 0.0
+        self._poll_backoff_until = 0.0
+        self._poll_in_flight = False
 
     async def async_will_remove_from_hass(self) -> None:
         await self.async_shutdown()
@@ -379,14 +384,23 @@ class GoveeBluetoothLight(LightEntity):
         return {"modelo": self._model, "modo": None if self._mode is None else f"{self._mode:02x}",
                 "dreamview_bytes": self._dreamview.hex(" ") if self._dreamview else None,
                 "segmentos_rgb": [list(x[1:]) for x in self._segmentos] if self._segmentos else None,
-                "segmentos_brilho": [x[0] for x in self._segmentos] if self._segmentos else None}
+                "segmentos_brilho": [x[0] for x in self._segmentos] if self._segmentos else None,
+                "ble_falhas": self._failures,
+                "poll_backoff_restante_s": max(0, round(self._poll_backoff_until - time.monotonic())) if self._poll_backoff_until else 0}
 
     def _adv_encrypted(self) -> bool:
         """Flag 0x40 no manufacturer data 0x88xx do anuncio (BleUtil.parseBleBroadcastPact)."""
         info = bluetooth.async_last_service_info(self.hass, self._mac.upper(), False)
         return bool(info) and any(k >> 8 == 0x88 and k & 0x40 for k in info.manufacturer_data)
 
-    async def _session(self, work):
+    def _notify_listeners(self) -> None:
+        for notify in list(self._listeners):
+            try:
+                notify()
+            except Exception as err:
+                _LOGGER.debug("Govee %s: listener ignorado por erro: %s", self._model, err)
+
+    async def _session(self, work, *, urgent: bool = False):
         async def run_session():
             dev = bluetooth.async_ble_device_from_address(self.hass, self._mac.upper(), True) or self._ble_device
             if dev is None:
@@ -395,26 +409,33 @@ class GoveeBluetoothLight(LightEntity):
                 return await work(s)
 
         try:
-            return await self._sessions.run(run_session)
+            res = await self._sessions.run(run_session, urgent=urgent)
+            if urgent:
+                # A confirmed user command restores availability immediately.
+                self._failures = 0
+                self._poll_backoff_until = 0.0
+            return res
         except SessionClosedError as err:
             raise HomeAssistantError(
                 f"Govee {self._model}: a entrada está a descarregar"
             ) from err
         except Exception as err:
-            # Cinco falhas seguidas, incluindo comandos e expirações, tornam a luz indisponível.
+            # Cinco falhas seguidas tornam a luz indisponível; leituras também entram em backoff BLE.
             self._failures += 1
+            self._poll_backoff_until = time.monotonic() + compute_poll_backoff(self._failures)
             if self.hass:
                 self.async_write_ha_state()
             if isinstance(err, HomeAssistantError):
                 raise
             raise HomeAssistantError(f"Govee {self._model}: {err}") from err
 
-    async def _read_state(self, s: GoveeSession) -> None:
+    async def _read_state(self, s: GoveeSession, full: bool = True) -> None:
+        # Core (3 requests): power, brightness, mode.
         self._state = (await s.request(frame(0xAA, 0x01)))[2] == 1
         self._brightness = max(1, round((await s.request(frame(0xAA, 0x04)))[2] * 255 / 100))
         mode = await s.request(frame(0xAA, 0x05, [0x01]))
         self._mode, self._mode_bytes = mode[2], bytes(mode[2:9])
-        if self._mode == 0x00 and bytes(mode[2:9]) != self._dreamview:
+        if self._mode == 0x00 and bytes(mode[2:9]) != self._dreamview and self._store is not None:
             self._dreamview = bytes(mode[2:9])
             await self._store.async_save({"bytes": self._dreamview.hex()})
         self._kelvin = (int.from_bytes(mode[4:6], "big") or None) if self._mode == 0x15 and mode[3] == 0x01 else None
@@ -422,51 +443,71 @@ class GoveeBluetoothLight(LightEntity):
             self._musica = bytes(mode[2:11])
         if self._model in MUSICA:
             self._video["sens_musica"] = max(1, self._musica[2])
-        if self._mode in (0x15, 0x02, 0x0B, 0x0D):  # modo cor: AA A5 <pagina> -> 4 x [bri R G B] por segmento
-            n = SEGMENTS.get(self._model, 0)
-            seg = []
-            for pagina in range(1, max(1, -(-n // 4)) + 1):
-                c = await s.request(frame(0xAA, 0xA5, [pagina]), 3)
-                seg += [tuple(c[3 + 4 * i:7 + 4 * i]) for i in range(4)]
-            self._rgb = seg[0][1:]
-            self._segmentos = seg[:n] or None
-        else:
-            self._segmentos = None
-        self._gradient = (await s.request(frame(0xAA, 0xA3)))[2] == 1
-        if self._model in HDMI_MODELS:  # AA A9 03 -> a9 03 02 <porta> (porta 1 = OpenAPI hdmiSource 1, 2026-10-13)
-            self._hdmi = (await s.request(frame(0xAA, 0xA9, [0x03]), 3))[4]
-
         cfg = VIDEO_MODELOS.get(self._model)
-        if cfg:  # VideoSaturationController A9 0E, VideoSensitivityController A9 01, BlackBorderRemoveController A9 0B
-            for chave in cfg["a9"]:
-                self._video[chave] = (await s.request(frame(0xAA, 0xA9, [VIDEO_PARAMS[chave]]), 3))[4]
+        if cfg:
             for chave in cfg["modo"]:
                 if self._dreamview and len(self._dreamview) > BYTE_MODO[chave]:
                     self._video[chave] = self._dreamview[BYTE_MODO[chave]]
+
+        if full:
+            # Extras (segments pages, gradient, HDMI, video A9 params) — bounded frequency.
+            if self._mode in (0x15, 0x02, 0x0B, 0x0D):
+                n = SEGMENTS.get(self._model, 0)
+                seg = []
+                for pagina in range(1, max(1, -(-n // 4)) + 1):
+                    c = await s.request(frame(0xAA, 0xA5, [pagina]), 3)
+                    seg += [tuple(c[3 + 4 * i:7 + 4 * i]) for i in range(4)]
+                self._rgb = seg[0][1:] if seg else self._rgb
+                self._segmentos = seg[:n] or None
+            else:
+                self._segmentos = None
+            self._gradient = (await s.request(frame(0xAA, 0xA3)))[2] == 1
+            if self._model in HDMI_MODELS:
+                self._hdmi = (await s.request(frame(0xAA, 0xA9, [0x03]), 3))[4]
+            if cfg:
+                for chave in cfg["a9"]:
+                    self._video[chave] = (await s.request(frame(0xAA, 0xA9, [VIDEO_PARAMS[chave]]), 3))[4]
+            self._extras_next_due = time.monotonic() + EXTRAS_POLL_INTERVAL_SECONDS
+
         self._failures = 0
-        for notify in self._listeners:
-            notify()
+        self._poll_backoff_until = 0.0
+        self._notify_listeners()
 
     async def async_update(self) -> None:
+        now = time.monotonic()
+        if self._poll_in_flight:
+            _LOGGER.debug("Govee %s: leitura anterior ainda em curso; a ignorar sobreposicao", self._model)
+            return
+        if self._failures > 0 and now < self._poll_backoff_until:
+            _LOGGER.debug("Govee %s: leitura adiada por backoff BLE (%s falhas seguidas)", self._model, self._failures)
+            return
+        full = self._gradient is None or now >= self._extras_next_due
+        self._poll_in_flight = True
         try:
-            await self._session(self._read_state)
-        except Exception as err:  # BLE ocupado (app do telemovel), fora de alcance... (_session ja contou)
+            await self._session(lambda s: self._read_state(s, full=full), urgent=False)
+        except Exception as err:
             _LOGGER.debug("Govee %s: leitura falhou (%s/5): %s", self._model, self._failures, err)
+        finally:
+            self._poll_in_flight = False
 
     async def async_set_gradient(self, on: bool) -> None:
         async def work(s: GoveeSession):
             await s.request(frame(0x33, 0xA3, [1 if on else 0]))
-            await self._read_state(s)
-        await self._session(work)
+        await self._session(work, urgent=True)
+        self._gradient = bool(on)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     async def async_set_hdmi(self, port: int) -> None:
         async def work(s: GoveeSession):
             await s.request(frame(0x33, 0xA9, [0x03, 0x01, port]))
-            await self._read_state(s)
-            if self._hdmi != port:
-                _LOGGER.warning("Govee %s: pedi HDMI %s mas o aparelho diz %s", self._model, port, self._hdmi)
-        await self._session(work)
+            # Single quick readback to catch Sync Box port refusal without 10 extra queries.
+            return (await s.request(frame(0xAA, 0xA9, [0x03]), 3))[4]
+        got = await self._session(work, urgent=True)
+        self._hdmi = got
+        if got != port:
+            _LOGGER.warning("Govee %s: pedi HDMI %s mas o aparelho diz %s", self._model, port, got)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     async def async_set_video(self, chave: str, valor: int) -> None:
@@ -478,38 +519,41 @@ class GoveeBluetoothLight(LightEntity):
 
         async def work(s: GoveeSession):
             await s.request(frame(0x33, 0xA9, [VIDEO_PARAMS[chave], 0x01, int(valor)]))
-            await self._read_state(s)
-        await self._session(work)
+        await self._session(work, urgent=True)
+        self._video[chave] = int(valor)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     @property
     def area(self) -> int | None:
-        """Byte do efeito do modo video guardado: 8 = Parte, 9 = Todos (Sub4Video.EFFECT_PART/EFFECT_ALL)."""
         return self._dreamview[2] if self._dreamview and len(self._dreamview) > 2 else None
 
     async def async_set_area(self, valor: int) -> None:
         await self._set_byte_dreamview(2, valor)
 
     async def _set_byte_dreamview(self, idx: int, valor: int) -> None:
-        """Muda um byte do modo video guardado. Com o DreamView ligado aplica ja (reenvia o modo);
-        desligado, fica guardado para quando se ligar."""
+        """Muda um byte do modo video guardado. Com DreamView ligado aplica ja (envia o modo)."""
         if not self._dreamview:
             raise HomeAssistantError("Ainda nao li o DreamView deste aparelho: liga-o uma vez na app Govee")
         b = bytearray(self._dreamview)
         b[idx] = valor
         self._dreamview = bytes(b)
-        await self._store.async_save({"bytes": self._dreamview.hex()})
+        if self._store is not None:
+            await self._store.async_save({"bytes": self._dreamview.hex()})
         if self._mode == 0x00:
             async def work(s: GoveeSession):
                 await s.request(frame(0x33, LedCommand.COLOR, self._dreamview))
-                await self._read_state(s)
-            await self._session(work)
-        for notify in self._listeners:
-            notify()
+            await self._session(work, urgent=True)
+        cfg = VIDEO_MODELOS.get(self._model)
+        if cfg:
+            for chave in cfg["modo"]:
+                if BYTE_MODO[chave] == idx:
+                    self._video[chave] = int(valor)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     async def _set_musica(self, idx: int, valor: int) -> None:
-        """Muda um byte do modo musica; aplica ja se a luz estiver em musica, senao fica para a proxima vez."""
+        """Muda um byte do modo musica; aplica ja se em musica, senao fica guardado."""
         b = bytearray(self._musica)
         b[idx] = valor
         self._musica = bytes(b)
@@ -517,14 +561,12 @@ class GoveeBluetoothLight(LightEntity):
         if self._mode == 0x13:
             async def work(s: GoveeSession):
                 await s.request(frame(0x33, LedCommand.COLOR, self._musica))
-                await self._read_state(s)
-            await self._session(work)
-        for notify in self._listeners:
-            notify()
+            await self._session(work, urgent=True)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     async def async_set_segments(self, segmentos, rgb, brilho) -> None:
-        """Cor e/ou brilho so de alguns segmentos (1..N; sem lista = todos): 15 01 RGB / 15 02 bri + mascara."""
+        """Cor e/ou brilho so de alguns segmentos (1..N; sem lista = todos)."""
         n = SEGMENTS.get(self._model)
         if not n:
             raise HomeAssistantError(f"Govee {self._model}: sem segmentos conhecidos")
@@ -542,8 +584,20 @@ class GoveeBluetoothLight(LightEntity):
                 await s.request(frame(0x33, LedCommand.COLOR, bytes([LedMode.SEGMENTS, 0x01, *rgb, 0, 0, 0, 0, 0]) + mask))
             if brilho:
                 await s.request(frame(0x33, LedCommand.COLOR, bytes([LedMode.SEGMENTS, 0x02, int(brilho)]) + mask))
-            await self._read_state(s)
-        await self._session(work)
+        await self._session(work, urgent=True)
+
+        self._state = True
+        self._kelvin = None
+        self._mode = 0x15
+        self._mode_bytes = bytes([0x15, 0x01])
+        segs = list(self._segmentos) if self._segmentos and len(self._segmentos) >= n else [(100, 255, 255, 255)] * n
+        for i in idx:
+            old = segs[i]
+            segs[i] = (int(round(brilho)) if brilho else old[0], *(tuple(rgb) if rgb else old[1:]))
+        self._segmentos = segs[:n]
+        if 0 in idx and rgb:
+            self._rgb = tuple(rgb)
+        self._notify_listeners()
         self.async_write_ha_state()
 
     def _branco(self, kelvin) -> bytes:
@@ -563,10 +617,20 @@ class GoveeBluetoothLight(LightEntity):
         if effect == DREAMVIEW and not self._dreamview:
             raise HomeAssistantError("Ainda nao li o DreamView deste aparelho: liga-o uma vez na app Govee")
 
+        musica_frame = None
+        if effect.startswith(MUSICA_PREFIXO):
+            code = next(c for c, n in MUSICA.get(self._model, {}).items() if MUSICA_PREFIXO + n == effect)
+            musica_frame = bytes([0x13, code]) + self._musica[2:]
+
+        scene_info = None
+        if effect and effect != DREAMVIEW and not effect.startswith(MUSICA_PREFIXO):
+            code, param = self._scenes[effect]
+            scene_info = (code, param)
+
         async def work(s: GoveeSession):
             await s.request(frame(0x33, LedCommand.POWER, [0x1]))
             if ATTR_BRIGHTNESS in kwargs:
-                pct = max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))  # estes modelos usam 1-100
+                pct = max(1, round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
                 await s.request(frame(0x33, LedCommand.BRIGHTNESS, [pct]))
             if ATTR_RGB_COLOR in kwargs:
                 await s.request(self._color(*kwargs[ATTR_RGB_COLOR]))
@@ -574,27 +638,70 @@ class GoveeBluetoothLight(LightEntity):
                 await s.request(self._branco(kwargs[ATTR_COLOR_TEMP_KELVIN]))
             if effect == DREAMVIEW:
                 await s.request(frame(0x33, LedCommand.COLOR, self._dreamview))
-            elif effect.startswith(MUSICA_PREFIXO):
-                code = next(c for c, n in MUSICA.get(self._model, {}).items() if MUSICA_PREFIXO + n == effect)
-                self._musica = bytes([0x13, code]) + self._musica[2:]
-                await s.request(frame(0x33, LedCommand.COLOR, self._musica))
-            elif effect:
-                code, param = self._scenes[effect]
-                if param:  # multi-pacote A3 (cmdType 02 RGBIC) e so depois o pacote de modo (KmpSceneCommandAssembler)
+            elif musica_frame is not None:
+                await s.request(frame(0x33, LedCommand.COLOR, musica_frame))
+            elif scene_info is not None:
+                code, param = scene_info
+                if param:
                     for command in prepareMultiplePacketsData(0xa3, array.array('B', [0x02]), array.array('B', param)):
                         await s.send(bytes(command))
                         await asyncio.sleep(0.05)
                 await s.request(frame(0x33, LedCommand.COLOR, [0x04, code & 0xFF, code >> 8]))
-            await self._read_state(s)
 
-        await self._session(work)
+        # s.request on 0x33 frames already waits for the device ACK; reflect confirmed intent locally.
+        await self._session(work, urgent=True)
+
+        self._state = True
+        if ATTR_BRIGHTNESS in kwargs:
+            self._brightness = int(kwargs[ATTR_BRIGHTNESS])
+        if ATTR_RGB_COLOR in kwargs:
+            self._rgb = tuple(kwargs[ATTR_RGB_COLOR])
+            self._kelvin = None
+            self._mode = 0x15
+        if ATTR_COLOR_TEMP_KELVIN in kwargs and self._model in KELVIN:
+            lo, hi = KELVIN[self._model]
+            self._kelvin = max(lo, min(hi, int(kwargs[ATTR_COLOR_TEMP_KELVIN])))
+            self._mode = 0x15
+        if effect == DREAMVIEW:
+            self._mode = 0x00
+            self._mode_bytes = bytes(self._dreamview) if self._dreamview else b"\x00"
+            self._kelvin = None
+        elif musica_frame is not None:
+            self._musica = musica_frame
+            self._mode = 0x13
+            self._mode_bytes = bytes(musica_frame[:7])
+            self._kelvin = None
+        elif scene_info is not None:
+            self._mode = 0x04
+            self._mode_bytes = bytes([0x04, scene_info[0] & 0xFF, scene_info[0] >> 8])
+            self._kelvin = None
+        self._notify_listeners()
+        self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs) -> None:
         async def work(s: GoveeSession):
             if self._model in NO_POWER_OFF:
                 await s.request(self._color(0, 0, 0))
-            else:
-                await s.request(frame(0x33, LedCommand.POWER, [0x0]))
-            await self._read_state(s)
+                # Single power read keeps Sync Box is_on semantics without full 10-query scan.
+                return (await s.request(frame(0xAA, 0x01)))[2] == 1
+            await s.request(frame(0x33, LedCommand.POWER, [0x0]))
+            return False
+        power_state = await self._session(work, urgent=True)
+        self._state = power_state
+        self._notify_listeners()
+        self.async_write_ha_state()
 
-        await self._session(work)
+
+class GoveeBoundEntity:
+    """Shared lifecycle helper for switch/select/number entities bound to a BLE light."""
+
+    def __init__(self, light) -> None:
+        self._light = light
+
+    async def async_added_to_hass(self) -> None:
+        if self.async_write_ha_state not in self._light._listeners:
+            self._light._listeners.append(self.async_write_ha_state)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self.async_write_ha_state in self._light._listeners:
+            self._light._listeners.remove(self.async_write_ha_state)

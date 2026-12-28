@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import voluptuous as vol
-from homeassistant import config_entries
+from functools import lru_cache
 
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,
@@ -16,9 +16,17 @@ from homeassistant.data_entry_flow import FlowResult
 from .const import DOMAIN, CONF_TYPE_API, CONF_TYPE_BLE
 from pathlib import Path
 
+
+@lru_cache(maxsize=1)
+def _scan_model_skus(jsons_dir: str) -> tuple[str, ...]:
+    """Blocking directory scan — always run in executor from config flow steps."""
+    p = Path(jsons_dir)
+    if not p.is_dir():
+        return ()
+    return tuple(sorted(f.stem for f in p.iterdir() if f.is_file() and f.suffix.lower() == ".json"))
+
 class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
-    CONNECTION_CLASS = config_entries.CONN_CLASS_CLOUD_POLL
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -27,17 +35,13 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
         self._discovery_info: None = None
         self._discovered_device: None = None
         self._discovered_devices: dict[str, str] = {}
-        self._available_models: list[str] = []
         self._available_config_types: dict[str, str] = {
             CONF_TYPE_API: 'API',
             CONF_TYPE_BLE: 'BLE',
         }
 
-        jsons_path = Path(Path(__file__).parent / "jsons")
-        for file in jsons_path.iterdir():
-            self._available_models.append(file.name.replace(".json", ""))
-
-        self._available_models.sort()
+    async def _async_available_models(self) -> list[str]:
+        return list(await self.hass.async_add_executor_job(_scan_model_skus, str(Path(__file__).parent / "jsons")))
 
     async def async_step_bluetooth(
             self, discovery_info: BluetoothServiceInfoBleak
@@ -52,6 +56,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Confirm discovery."""
+        available_models = await self._async_available_models()
         assert self._discovery_info is not None
         discovery_info = self._discovery_info
         title = discovery_info.name
@@ -71,7 +76,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="bluetooth_confirm",
             description_placeholders=placeholders,
             data_schema=vol.Schema({
-                vol.Required(CONF_MODEL): vol.In(self._available_models)
+                vol.Required(CONF_MODEL): vol.In(available_models)
             }),
         )
 
@@ -101,6 +106,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         errors = {}
+        available_models = await self._async_available_models()
         current_addresses = self._async_current_ids()
         for discovery_info in async_discovered_service_info(self.hass, False):
             address = discovery_info.address
@@ -124,7 +130,7 @@ class GoveeConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="ble",
             data_schema=vol.Schema({
                 vol.Required(CONF_ADDRESS): vol.In(self._discovered_devices),
-                vol.Required(CONF_MODEL): vol.In(self._available_models)
+                vol.Required(CONF_MODEL): vol.In(available_models)
             }),
             errors=errors
         )

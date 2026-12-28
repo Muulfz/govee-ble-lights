@@ -2,7 +2,7 @@
 from homeassistant.components.select import SelectEntity
 
 from .const import DOMAIN
-from .light import VIDEO_MODELOS
+from .light import VIDEO_MODELOS, GoveeBoundEntity
 
 HDMI_MODELS = {"H6604"}
 
@@ -17,18 +17,16 @@ async def async_setup_entry(hass, entry, async_add_entities):
     async_add_entities(novas)
 
 
-class GoveeHdmiSelect(SelectEntity):
+class GoveeHdmiSelect(GoveeBoundEntity, SelectEntity):
     _attr_should_poll = False
     _attr_icon = "mdi:video-input-hdmi"
     _attr_options = ["1", "2", "3", "4"]
 
     def __init__(self, light) -> None:
-        self._light = light
+        super().__init__(light)
         self._attr_unique_id = f"{light.unique_id}_hdmi"
         self._attr_name = f"Govee {light._model} HDMI"
 
-    async def async_added_to_hass(self) -> None:
-        self._light._listeners.append(self.async_write_ha_state)
 
     @property
     def available(self) -> bool:
@@ -42,19 +40,17 @@ class GoveeHdmiSelect(SelectEntity):
         await self._light.async_set_hdmi(int(option))
 
 
-class GoveeAreaSelect(SelectEntity):
+class GoveeAreaSelect(GoveeBoundEntity, SelectEntity):
     """Area do DreamView: Parte / Todos (byte do efeito no modo video)."""
     _attr_should_poll = False
     _attr_icon = "mdi:television-ambient-light"
     def __init__(self, light) -> None:
-        self._light = light
+        super().__init__(light)
         self._areas = VIDEO_MODELOS[light._model]["areas"]
         self._attr_options = list(self._areas.values())
         self._attr_unique_id = f"{light.unique_id}_area"
         self._attr_name = f"Govee {light._model} Area"
 
-    async def async_added_to_hass(self) -> None:
-        self._light._listeners.append(self.async_write_ha_state)
 
     @property
     def available(self) -> bool:
